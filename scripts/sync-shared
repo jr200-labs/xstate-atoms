@@ -90,6 +90,106 @@ fetch_shared() {
     fetch_from "$SHARED_BASE_URL" "$remote" "$out"
 }
 
+# Only Renovate's daily cron varies by repository. Render into a temporary
+# file so an identity/fetch failure never damages the committed caller.
+renovate_cron() {
+    local identity="${GITHUB_REPOSITORY:-}" remote checksum slot
+    if [ -z "$identity" ]; then
+        remote=$(git config --get remote.origin.url 2>/dev/null) || remote=""
+        case "$remote" in
+            https://github.com/*) identity=${remote#https://github.com/} ;;
+            git@github.com:*) identity=${remote#git@github.com:} ;;
+            ssh://git@github.com/*) identity=${remote#ssh://git@github.com/} ;;
+        esac
+        identity=${identity%.git}
+    fi
+    [[ "$identity" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
+        warn "Renovate staggering requires GITHUB_REPOSITORY or a GitHub origin remote"
+        return 1
+    }
+    # POSIX cksum is available on Linux and macOS. Hash only owner/repo,
+    # without a newline, so every sync and check chooses the same UTC slot.
+    checksum=$(printf '%s' "$identity" | tr '[:upper:]' '[:lower:]' | cksum) || return 1
+    checksum=${checksum%% *}
+    slot=$((checksum % 59))
+    printf '%s 16 * * *\n' "$((1 + slot))"
+}
+
+fetch_workflow() {
+    local workflow="$1" out="$2" staged cron
+    staged=$(mktemp) || return 1
+    if ! fetch "workflows/${workflow}.yaml" "$staged"; then
+        rm -f "$staged"
+        return 1
+    fi
+    if [[ "$workflow" = ci-docker || "$workflow" = ci-docker-seed ]]; then
+        local timeout ignored event
+        ignored=$(yq -o=json -I=0 '.["docker-ci-paths-ignore"] // []' "$CONFIG") || return 1
+        if [[ "$ignored" != '[]' ]]; then
+            if ! printf '%s\n' "$ignored" | yq -e 'tag == "!!seq" and (map(select(tag != "!!str" or . == "")) | length == 0)' >/dev/null; then
+                warn "docker-ci-paths-ignore must be a list of nonempty path patterns"
+                rm -f "$staged"
+                return 1
+            fi
+            event=pull_request
+            [[ "$workflow" != ci-docker-seed ]] || event=push
+            EVENT="$event" IGNORED="$ignored" yq -i '.on[strenv(EVENT)].paths-ignore = (strenv(IGNORED) | from_json)' "$staged" || return 1
+        fi
+        timeout=$(yq -r '.["docker-ci-timeout-minutes"] // 0' "$CONFIG") || return 1
+        if [[ ! "$timeout" =~ ^(0|[1-9][0-9]*)$ ]] || (( timeout > 360 )); then
+            warn "docker-ci-timeout-minutes must be between 0 and 360"
+            rm -f "$staged"
+            return 1
+        fi
+        if [[ "$workflow" = ci-docker && "$rust_bazel_image_ci" == true ]]; then
+            yq -i '.on.push.branches = ["master", "main"]' "$staged" || return 1
+        fi
+        if (( timeout > 0 )); then
+            TIMEOUT_MINUTES="$timeout" yq -i '.jobs.ci.with.["timeout-minutes"] = env(TIMEOUT_MINUTES)' "$staged" || return 1
+        fi
+        if [[ "$workflow" = ci-docker ]] && yq -e '.["docker-ci-ghcr-read"] == true' "$CONFIG" >/dev/null; then
+            yq -i '.permissions.packages = "read" | .jobs.ci.uses = "jr200-labs/github-action-templates/.github/workflows/ci_docker_ghcr.yaml@master"' "$staged" || return 1
+        fi
+    fi
+    if [[ "$workflow" = ci-rust ]]; then
+        local bazel targets
+        if yq -e 'has("rust-bazel")' "$CONFIG" >/dev/null 2>&1; then
+            if ! yq -e '.["rust-bazel"] | tag == "!!bool"' "$CONFIG" >/dev/null; then
+                warn "rust-bazel must be true or false"
+                rm -f "$staged"
+                return 1
+            fi
+            bazel=$(yq -r '.["rust-bazel"]' "$CONFIG") || return 1
+        else
+            bazel=true
+        fi
+        if [[ "$rust_bazel_image_ci" == true ]]; then
+            yq -i '.jobs.ci.with."format-only" = true' "$staged" || return 1
+        fi
+        if [[ "$bazel" == false ]]; then
+            yq -i '.jobs.ci.with.bazel = false' "$staged" || return 1
+        fi
+        if yq -e 'has("rust-bazel-targets")' "$CONFIG" >/dev/null 2>&1; then
+            targets=$(yq -o=json -I=0 '.["rust-bazel-targets"]' "$CONFIG") || return 1
+            if ! printf '%s\n' "$targets" | yq -p=json -e 'tag == "!!seq" and length > 0 and (map(select(tag != "!!str" or (test("^//[A-Za-z0-9_./:+,@=-]+$") | not))) | length == 0)' >/dev/null 2>&1; then
+                warn "rust-bazel-targets must be a nonempty list of in-repository Bazel target patterns"
+                rm -f "$staged"
+                return 1
+            fi
+            BAZEL_TARGETS="$targets" yq -i '.jobs.ci.with.["bazel-targets"] = strenv(BAZEL_TARGETS)' "$staged" || return 1
+        fi
+    fi
+    if [ "$workflow" = renovate ]; then
+        cron=$(renovate_cron) || { rm -f "$staged"; return 1; }
+        if ! RENOVATE_CRON="$cron" yq -i '.on.schedule = [{"cron": strenv(RENOVATE_CRON)}]' "$staged"; then
+            rm -f "$staged"
+            return 1
+        fi
+    fi
+    mkdir -p "$(dirname "$out")"
+    mv "$staged" "$out"
+}
+
 refresh_entrypoints() {
     local temp_dir changed_self=0 entry staged
     temp_dir=$(mktemp -d)
@@ -198,7 +298,7 @@ cleanup_legacy_commitlint() {
 
 has_resolved_workflow() {
     local workflow="$1"
-    echo "$WORKFLOWS" | grep -qx "$workflow"
+    grep -Fqx -- "$workflow" <<<"$WORKFLOWS"
 }
 
 enforce_release_config_policy() {
@@ -271,11 +371,13 @@ resolve_workflows() {
         if ! fetch "groups/${group}.yaml" "$group_file"; then
             warn "fetch failed: groups/${group}.yaml"
             rm -f "$group_file"
-            [ "$STRICT" = 1 ] && exit 1
-            continue
+            return 1
         fi
         local includes
-        includes=$(yq -r '.includes[]' "$group_file")
+        if ! includes=$(yq -r '.includes[]' "$group_file"); then
+            rm -f "$group_file"
+            return 1
+        fi
         rm -f "$group_file"
         resolved="${resolved}${includes}"$'\n'
     done <<<"$groups"
@@ -283,8 +385,27 @@ resolve_workflows() {
     echo "$resolved" | sort -u | grep -v '^$'
 }
 
-WORKFLOWS=$(resolve_workflows)
+if ! WORKFLOWS=$(resolve_workflows); then
+    warn "group resolution incomplete; keeping existing workflows"
+    [ "$STRICT" = 1 ] && exit 1
+    exit 0
+fi
 [ -z "$WORKFLOWS" ] && die "no workflows resolved"
+
+# A Rust image that owns Bazel testing and Clippy replaces the host-side
+# compile. Other images can run Bazel tests without changing Rust CI.
+rust_bazel_image_ci=false
+if has_resolved_workflow ci-rust && [[ -f .github/images.yaml ]] &&
+        yq -e '.images[] | select(has("ci-bazel-test-targets") and .["ci-bazel-clippy"] == true)' .github/images.yaml >/dev/null; then
+    has_resolved_workflow ci-docker || die "Bazel image CI requires the docker-ci group"
+    if yq -e '.["rust-bazel"] == false' "$CONFIG" >/dev/null; then
+        die "Bazel image CI requires rust-bazel to be enabled"
+    fi
+    if yq -e '(.["docker-ci-paths-ignore"] // []) | length > 0' "$CONFIG" >/dev/null; then
+        die "Bazel image CI requires Docker CI on every pull request"
+    fi
+    rust_bazel_image_ci=true
+fi
 
 # Resolve optional repository-relative supporting files declared by groups.
 resolve_files() {
@@ -332,14 +453,30 @@ case "$MODE" in
     write|bootstrap)
         refresh_entrypoints "$@" || exit 1
         mkdir -p "$WORKFLOWS_DIR" scripts
+        workflows_synced=1
         while IFS= read -r wf; do
-            if fetch "workflows/${wf}.yaml" "${WORKFLOWS_DIR}/${wf}.yaml"; then
+            if fetch_workflow "$wf" "${WORKFLOWS_DIR}/${wf}.yaml"; then
                 echo "synced: ${wf}.yaml"
             else
                 warn "fetch failed: workflows/${wf}.yaml"
+                workflows_synced=0
                 [ "$STRICT" = 1 ] && exit 1
             fi
         done <<<"$WORKFLOWS"
+        # Retired or deselected shared callers must stop triggering. Explicitly
+        # marked generated files are owned by sync; keep bespoke workflows.
+        if [ "$workflows_synced" = 1 ]; then
+            for local_workflow in "$WORKFLOWS_DIR"/*.yaml; do
+                [ -f "$local_workflow" ] || continue
+                workflow_name=$(basename "$local_workflow" .yaml)
+                [[ "$workflow_name" == bespoke_* ]] && continue
+                has_resolved_workflow "$workflow_name" && continue
+                if [ "$(head -n 1 "$local_workflow")" = "# GENERATED/SHARED WORKFLOW: copied into consuming repos by sync-shared." ]; then
+                    rm "$local_workflow"
+                    echo "removed: ${local_workflow} (no longer in resolved shared set)"
+                fi
+            done
+        fi
         while IFS= read -r file; do
             [ -z "$file" ] && continue
             validate_file_path "$file"
@@ -381,7 +518,7 @@ case "$MODE" in
         while IFS= read -r wf; do
             local_file="${WORKFLOWS_DIR}/${wf}.yaml"
             remote_file="${tmpdir}/${wf}.yaml"
-            if ! fetch "workflows/${wf}.yaml" "$remote_file"; then
+            if ! fetch_workflow "$wf" "$remote_file"; then
                 warn "fetch failed: workflows/${wf}.yaml"
                 rc=1
                 continue
@@ -453,7 +590,7 @@ case "$MODE" in
             if [[ "$name" == bespoke_* ]]; then
                 continue
             fi
-            if ! echo "$WORKFLOWS" | grep -qx "$name"; then
+            if ! has_resolved_workflow "$name"; then
                 echo "unexpected workflow: $f (not in resolved set; rename to bespoke_*.yaml or remove)"
                 rc=1
             fi
