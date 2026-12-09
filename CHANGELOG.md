@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.33](https://github.com/jr200-labs/xstate-atoms/compare/v0.5.32...v0.5.33) (2026-12-09)
+
+
+### Features
+
+* **deps:** update dependency @jr200-labs/xstate-duckdb to v2 ([#164](https://github.com/jr200-labs/xstate-atoms/issues/164)) ([ded28cb](https://github.com/jr200-labs/xstate-atoms/commit/ded28cbac1f8f04b38a19e7f26c54c2a244fbad5))
+
+
+### Bug Fixes
+
+* **deps:** update actions/create-github-app-token action to v3.3.0 ([#163](https://github.com/jr200-labs/xstate-atoms/issues/163)) ([4537f7b](https://github.com/jr200-labs/xstate-atoms/commit/4537f7bc39d74b4efabbd29c3c4eeb1530f31437))
+* **deps:** update dependency jr200-labs/github-action-templates to shared-v0.1.75 ([#162](https://github.com/jr200-labs/xstate-atoms/issues/162)) ([2b082a3](https://github.com/jr200-labs/xstate-atoms/commit/2b082a32b45151324e024ad7b78c32e59e379784))
+
 ## [0.5.32](https://github.com/jr200-labs/xstate-atoms/compare/v0.5.31...v0.5.32) (2026-10-05)
 
 
